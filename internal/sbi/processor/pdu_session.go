@@ -310,6 +310,11 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		return
 	}
 
+	if len(smContext.PendingChargingGrant) > 0 {
+		p.updateGrantedQuota(smContext, smContext.PendingChargingGrant)
+		smContext.PendingChargingGrant = nil
+	}
+
 	// generate goroutine to handle PFCP and
 	// reply PDUSessionSMContextCreate rsp immediately
 	needUnlock = false

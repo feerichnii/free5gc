@@ -191,3 +191,48 @@ func TestInitialMultipleUnitUsageUsesLocalPccRuleTemplate(t *testing.T) {
 	require.NotNil(t, usage[0].RequestedUnit)
 	require.Equal(t, int32(1000), usage[0].RequestedUnit.TotalVolume)
 }
+
+func TestGrantedQuotaWithoutUPFIDAppliesToRatingGroup(t *testing.T) {
+	const upfID = "anchor-upf"
+	urr := &smf_context.URR{URRID: 7}
+	sm := &smf_context.SMContext{
+		ChargingInfo: map[uint32]*smf_context.ChargingInfo{
+			7: {
+				RatingGroup:    13,
+				UpfId:          upfID,
+				ChargingMethod: models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING,
+			},
+		},
+		UrrTable: map[string]map[uint32]*smf_context.UrrEntry{
+			upfID: {7: {Rule: urr, State: smf_context.RULE_INITIAL, RefCount: 1}},
+		},
+	}
+	(&Processor{}).updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{{
+		RatingGroup:          13,
+		GrantedUnit:          &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 512000},
+		VolumeQuotaThreshold: 256000,
+		ValidityTime:         3600,
+		Triggers: []models.Chf_ConvCharging_Trigger{
+			{TriggerType: models.Chf_ConvCharging_TriggerType_QUOTA_THRESHOLD},
+			{TriggerType: models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED},
+		},
+	}})
+	require.Equal(t, uint64(512000), urr.VolumeQuota)
+	require.Equal(t, uint64(256000), urr.VolumeThreshold)
+	require.True(t, urr.ReportingTrigger.HasVOLQU())
+	require.True(t, urr.ReportingTrigger.HasVOLTH())
+	require.True(t, urr.ReportingTrigger.HasQUVTI())
+	require.False(t, urr.QuotaValidityTime.IsZero())
+	require.Equal(t, smf_context.RULE_INITIAL, sm.GetUrrState(upfID, 7))
+
+	sm.UrrTable[upfID][7].State = smf_context.RULE_CREATE
+	(&Processor{}).updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{{
+		RatingGroup: 13,
+		GrantedUnit: &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 1000},
+		Triggers: []models.Chf_ConvCharging_Trigger{
+			{TriggerType: models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED},
+		},
+	}})
+	require.Equal(t, smf_context.RULE_UPDATE, sm.GetUrrState(upfID, 7))
+	require.Equal(t, uint64(1000), urr.VolumeQuota)
+}

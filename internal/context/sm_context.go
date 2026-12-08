@@ -225,6 +225,9 @@ type SMContext struct {
 	// The first container uses 1. The generated model marks the field omitempty, so 0 is
 	// omitted from JSON and the CHF rejects the update as a missing required field.
 	LocalSequenceNumber int32
+	// PendingChargingGrant is the CHF Create response applied after PCC rules
+	// create the charging URRs. Create runs before those URRs exist.
+	PendingChargingGrant []models.Chf_ConvCharging_MultipleUnitInformation
 	// Each PDU session has a unique charging id
 	ChargingID    int32
 	RequestedUnit int32

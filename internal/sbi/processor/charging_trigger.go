@@ -21,8 +21,11 @@ func (p *Processor) CreateChargingSession(smContext *smf_context.SMContext, deci
 			logger.ChargingLog.Warnf("PCC rule template for charging create: %+v", err)
 		}
 	}
-	_, problemDetails, err := p.Consumer().SendConvergedChargingRequest(smContext, smf_context.CHARGING_INIT,
+	rsp, problemDetails, err := p.Consumer().SendConvergedChargingRequest(smContext, smf_context.CHARGING_INIT,
 		initialMultipleUnitUsage(smContext, decision))
+	if rsp != nil {
+		smContext.PendingChargingGrant = rsp.MultipleUnitInformation
+	}
 	if problemDetails != nil {
 		logger.ChargingLog.Errorf("Send Charging Data Request[Init] Failed Problem[%+v]", problemDetails)
 	} else if err != nil {
@@ -341,14 +344,23 @@ func buildMultiUnitUsageFromUsageReport(
 
 func getUrrsByRg(smContext *smf_context.SMContext, upfId string, rg int32) []*smf_context.URR {
 	var foundUrrs []*smf_context.URR
-
-	if entries, ok := smContext.UrrTable[upfId]; ok {
+	collect := func(entries map[uint32]*smf_context.UrrEntry) {
 		for urrID, entry := range entries {
 			if entry.State != smf_context.RULE_REMOVE && entry.RefCount > 0 &&
 				smContext.ChargingInfo[urrID] != nil && smContext.ChargingInfo[urrID].RatingGroup == rg {
 				foundUrrs = append(foundUrrs, entry.Rule)
 				logger.ChargingLog.Debugf("Found URR[%d] for RatingGroup[%d], UpfId=%s", urrID, rg, upfId)
 			}
+		}
+	}
+
+	if upfId != "" {
+		collect(smContext.UrrTable[upfId])
+	} else {
+		// A CHF that omits uPFID still grants quota for the rating group.
+		for id, entries := range smContext.UrrTable {
+			logger.ChargingLog.Debugf("CHF omitted UPFID, searching RatingGroup[%d] on UPF %s", rg, id)
+			collect(entries)
 		}
 	}
 
@@ -393,7 +405,15 @@ func (p *Processor) updateGrantedQuota(
 		for _, urr := range urrs {
 			logger.ChargingLog.Debugf("Will update URR[%d] with quota from RatingGroup[%d]", urr.URRID, rg)
 			trigger := pfcptype.ReportingTrigger{}
-			smContext.SetUrrState(upfId, urr.URRID, smf_context.RULE_UPDATE)
+			realUpf := upfId
+			if chgInfo := smContext.ChargingInfo[urr.URRID]; chgInfo != nil && chgInfo.UpfId != "" {
+				realUpf = chgInfo.UpfId
+			}
+			// A URR that has not been installed yet must stay INITIAL so PFCP
+			// Session Establishment carries the granted quota.
+			if smContext.GetUrrState(realUpf, urr.URRID) != smf_context.RULE_INITIAL {
+				smContext.SetUrrState(realUpf, urr.URRID, smf_context.RULE_UPDATE)
+			}
 			chgInfo := smContext.ChargingInfo[urr.URRID]
 
 			for _, t := range ui.Triggers {
@@ -505,7 +525,7 @@ func (p *Processor) updateGrantedQuota(
 				// that the validity time is counted by the UPF, the volume limit is counted by the SMF
 				case models.Chf_ConvCharging_TriggerType_VALIDITY_TIME:
 					if ui.ValidityTime != 0 {
-						urr.ReportingTrigger.SetQUVTI()
+						trigger.SetQUVTI()
 						urr.QuotaValidityTime = time.Now().Add(time.Second * time.Duration(ui.ValidityTime))
 					}
 				case models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED:
@@ -524,6 +544,10 @@ func (p *Processor) updateGrantedQuota(
 				}
 			}
 
+			if ui.ValidityTime != 0 && urr.QuotaValidityTime.IsZero() {
+				trigger.SetQUVTI()
+				urr.QuotaValidityTime = time.Now().Add(time.Second * time.Duration(ui.ValidityTime))
+			}
 			urr.ReportingTrigger = trigger
 		} // end for each urr
 	}
