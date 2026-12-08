@@ -67,6 +67,11 @@ func initialMultipleUnitUsage(
 			}
 			seen[chg.RatingGroup] = struct{}{}
 			item := models.Chf_ConvCharging_MultipleUnitUsage{RatingGroup: chg.RatingGroup}
+			// SelectedUPF is already chosen before Charging Data Create. Send its
+			// UUID so a CHF that echoes uPFID lets SMF apply the grant precisely.
+			if smContext != nil && smContext.SelectedUPF != nil && smContext.SelectedUPF.UPF != nil {
+				item.UPFID = smContext.SelectedUPF.UPF.UUID()
+			}
 			if withQuota && chg.Online && smContext != nil && smContext.RequestedUnit > 0 {
 				item.RequestedUnit = &models.Chf_ConvCharging_RequestedUnit{
 					TotalVolume:    smContext.RequestedUnit,
@@ -321,7 +326,7 @@ func buildMultiUnitUsageFromUsageReport(
 			// A later live report can share a group with an earlier final report.
 			if chgInfo.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING &&
 				ur.ReportTpye != models.Chf_ConvCharging_TriggerType_FINAL &&
-				len(getUrrsByRg(smContext, upfID, rg)) != 0 {
+				len(getLiveUrrsByRg(smContext, upfID, rg)) != 0 {
 				unitUsage.RequestedUnit = &models.Chf_ConvCharging_RequestedUnit{
 					TotalVolume: smContext.RequestedUnit, DownlinkVolume: smContext.RequestedUnit,
 					UplinkVolume: smContext.RequestedUnit,
@@ -342,25 +347,47 @@ func buildMultiUnitUsageFromUsageReport(
 	return multipleUnitUsage
 }
 
+// getLiveUrrsByRg returns charging URRs that are still attached to at least one PDR.
+// Used when deciding whether to request more credit for a live service.
+func getLiveUrrsByRg(smContext *smf_context.SMContext, upfId string, rg int32) []*smf_context.URR {
+	return collectUrrsByRg(smContext, upfId, rg, true)
+}
+
+// getUrrsByRg returns charging URRs for a rating group so granted quota can be
+// installed. RefCount may still be 0 for a RULE_INITIAL URR created before PDR
+// attach, so quota application does not require a live PDR reference.
 func getUrrsByRg(smContext *smf_context.SMContext, upfId string, rg int32) []*smf_context.URR {
+	return collectUrrsByRg(smContext, upfId, rg, false)
+}
+
+func collectUrrsByRg(
+	smContext *smf_context.SMContext, upfId string, rg int32, requireRef bool,
+) []*smf_context.URR {
 	var foundUrrs []*smf_context.URR
-	collect := func(entries map[uint32]*smf_context.UrrEntry) {
+	collect := func(entries map[uint32]*smf_context.UrrEntry, searchUpf string) {
 		for urrID, entry := range entries {
-			if entry.State != smf_context.RULE_REMOVE && entry.RefCount > 0 &&
-				smContext.ChargingInfo[urrID] != nil && smContext.ChargingInfo[urrID].RatingGroup == rg {
-				foundUrrs = append(foundUrrs, entry.Rule)
-				logger.ChargingLog.Debugf("Found URR[%d] for RatingGroup[%d], UpfId=%s", urrID, rg, upfId)
+			if entry == nil || entry.Rule == nil || entry.State == smf_context.RULE_REMOVE {
+				continue
 			}
+			if requireRef && entry.RefCount <= 0 {
+				continue
+			}
+			info := smContext.ChargingInfo[urrID]
+			if info == nil || info.RatingGroup != rg {
+				continue
+			}
+			foundUrrs = append(foundUrrs, entry.Rule)
+			logger.ChargingLog.Debugf("Found URR[%d] for RatingGroup[%d], UpfId=%s", urrID, rg, searchUpf)
 		}
 	}
 
 	if upfId != "" {
-		collect(smContext.UrrTable[upfId])
+		collect(smContext.UrrTable[upfId], upfId)
 	} else {
-		// A CHF that omits uPFID still grants quota for the rating group.
+		// CHF omitted uPFID (or Create had none to echo): match by rating group.
 		for id, entries := range smContext.UrrTable {
 			logger.ChargingLog.Debugf("CHF omitted UPFID, searching RatingGroup[%d] on UPF %s", rg, id)
-			collect(entries)
+			collect(entries, id)
 		}
 	}
 
@@ -370,6 +397,106 @@ func getUrrsByRg(smContext *smf_context.SMContext, upfId string, rg int32) []*sm
 	}
 
 	return foundUrrs
+}
+
+// ensureChargingUrrsForPendingGrant creates online/offline charging URRs for
+// rating groups granted on Charging Data Create when ApplyPccRules did not
+// install them yet (or failed after Create already received grantedUnit).
+func (p *Processor) ensureChargingUrrsForPendingGrant(
+	smContext *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
+) {
+	if smContext == nil || len(smContext.PendingChargingGrant) == 0 {
+		return
+	}
+	if decision != nil {
+		if err := smf_context.SupplementPccRulesFromConfig(decision); err != nil {
+			logger.ChargingLog.Warnf("PCC rule template while ensuring create quota URRs: %+v", err)
+		}
+	}
+
+	path := chargingDataPath(smContext)
+	if path == nil {
+		logger.ChargingLog.Warnf("No activated data path to install charging URRs for pending CHF grant")
+		return
+	}
+
+	for _, ui := range smContext.PendingChargingGrant {
+		upfId := ui.UPFID
+		if len(getUrrsByRg(smContext, upfId, ui.RatingGroup)) > 0 {
+			continue
+		}
+		chgData := chargingDataForRatingGroup(smContext, decision, ui.RatingGroup)
+		if chgData == nil {
+			logger.ChargingLog.Warnf(
+				"No charging data for RatingGroup[%d] while ensuring URR for pending CHF grant", ui.RatingGroup)
+			continue
+		}
+		level := smf_context.PduSessionCharging
+		for _, rule := range smContext.PCCRules {
+			if rule == nil || rule.RefChgDataID() == "" {
+				continue
+			}
+			data := smContext.ChargingData[rule.RefChgDataID()]
+			if data == nil && decision != nil {
+				data = decision.ChgDecs[rule.RefChgDataID()]
+			}
+			if data == nil || data.RatingGroup != ui.RatingGroup {
+				continue
+			}
+			if chgLevel, err := rule.IdentifyChargingLevel(); err == nil {
+				level = chgLevel
+			}
+			break
+		}
+		logger.ChargingLog.Infof(
+			"Creating charging URR for pending CHF grant RatingGroup[%d] on data path", ui.RatingGroup)
+		path.AddChargingRules(smContext, level, chgData, nil)
+	}
+}
+
+func chargingDataPath(smContext *smf_context.SMContext) *smf_context.DataPath {
+	if smContext == nil || smContext.Tunnel == nil {
+		return nil
+	}
+	if path := smContext.Tunnel.DataPathPool.GetDefaultPath(); path != nil && path.Activated {
+		return path
+	}
+	for _, path := range smContext.Tunnel.DataPathPool {
+		if path != nil && path.Activated {
+			return path
+		}
+	}
+	return nil
+}
+
+func chargingDataForRatingGroup(
+	smContext *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision, rg int32,
+) *models.Pcf_SMPolCtrl_ChargingData {
+	match := func(data *models.Pcf_SMPolCtrl_ChargingData) bool {
+		return data != nil && data.RatingGroup == rg && (data.Online || data.Offline)
+	}
+	if smContext != nil {
+		for _, data := range smContext.ChargingData {
+			if match(data) {
+				return data
+			}
+		}
+	}
+	if decision != nil {
+		for _, data := range decision.ChgDecs {
+			if match(data) {
+				return data
+			}
+		}
+	}
+	if factory.SmfConfig != nil && factory.SmfConfig.Configuration != nil {
+		for _, data := range factory.SmfConfig.Configuration.ChgDecs {
+			if match(data) {
+				return data
+			}
+		}
+	}
+	return nil
 }
 
 // Update the urr by the charging information renewed by chf
@@ -386,9 +513,27 @@ func (p *Processor) updateGrantedQuota(
 
 		urrs := getUrrsByRg(smContext, upfId, rg)
 		if len(urrs) == 0 {
+			// Only treat the grant as retired when every charging identity for
+			// this rating group (and UPF, when provided) has left UrrTable.
 			retired := false
-			for _, info := range smContext.ChargingInfo {
-				if info.UpfId == upfId && info.RatingGroup == rg {
+			for urrID, info := range smContext.ChargingInfo {
+				if info == nil || info.RatingGroup != rg {
+					continue
+				}
+				if upfId != "" && info.UpfId != "" && info.UpfId != upfId {
+					continue
+				}
+				stillPresent := false
+				for id, entries := range smContext.UrrTable {
+					if upfId != "" && id != upfId {
+						continue
+					}
+					if entry := entries[urrID]; entry != nil && entry.State != smf_context.RULE_REMOVE {
+						stillPresent = true
+						break
+					}
+				}
+				if !stillPresent {
 					retired = true
 					break
 				}

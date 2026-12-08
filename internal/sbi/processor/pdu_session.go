@@ -311,6 +311,9 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	}
 
 	if len(smContext.PendingChargingGrant) > 0 {
+		// Create may finish before ApplyPccRules installs the rating-group URR.
+		// Ensure the URR exists on the selected path, then install grantedUnit.
+		p.ensureChargingUrrsForPendingGrant(smContext, smPolicyDecision)
 		p.updateGrantedQuota(smContext, smContext.PendingChargingGrant)
 		smContext.PendingChargingGrant = nil
 	}

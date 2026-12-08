@@ -1,6 +1,8 @@
 package processor
 
 import (
+	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -8,6 +10,7 @@ import (
 
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 	"github.com/free5gc/smf/pkg/factory"
 )
 
@@ -153,12 +156,45 @@ func TestInitialMultipleUnitUsageFromPccRules(t *testing.T) {
 	require.Equal(t, int32(100), usage[0].RatingGroup)
 	require.Nil(t, usage[0].RequestedUnit)
 	require.Equal(t, int32(200), usage[1].RatingGroup)
+	require.Empty(t, usage[0].UPFID)
 
 	factory.SmfConfig.Configuration.ChargingCreateMultipleUnitUsage = "ratingGroupQuota"
 	usage = initialMultipleUnitUsage(sm, decision)
 	require.NotNil(t, usage[0].RequestedUnit)
 	require.Equal(t, int32(1000), usage[0].RequestedUnit.TotalVolume)
 	require.Nil(t, usage[1].RequestedUnit, "offline rating group does not request quota")
+}
+
+func TestInitialMultipleUnitUsageIncludesSelectedUPFID(t *testing.T) {
+	old := factory.SmfConfig
+	t.Cleanup(func() { factory.SmfConfig = old })
+	require.NoError(t, smf_context.InitSmfContext(&factory.Config{
+		Info: &factory.Info{Version: "1.0.0", Description: "create upfid"},
+		Configuration: &factory.Configuration{
+			Sbi:  &factory.Sbi{RegisterIPv4: "127.0.0.1", BindingIPv4: "127.0.0.1"},
+			PFCP: &factory.PFCP{ExternalAddr: "127.0.0.1", NodeID: "127.0.0.1"},
+		},
+	}))
+	factory.SmfConfig = &factory.Config{Configuration: &factory.Configuration{
+		ChargingCreateMultipleUnitUsage: "ratingGroup",
+	}}
+	upf := smf_context.NewUPF(&pfcptype.NodeID{
+		NodeIdType: pfcptype.NodeIdTypeIpv4Address, IP: net.ParseIP("192.0.2.50").To4(),
+	}, nil)
+	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{
+			"SERVICE_1": {PccRuleId: "SERVICE_1", RefChgData: []string{"ChgId-2"}},
+		},
+		ChgDecs: map[string]*models.Pcf_SMPolCtrl_ChargingData{
+			"ChgId-2": {ChgId: "ChgId-2", RatingGroup: 13, Online: true},
+		},
+	}
+	usage := initialMultipleUnitUsage(&smf_context.SMContext{
+		SelectedUPF: &smf_context.UPNode{UPF: upf},
+	}, decision)
+	require.Len(t, usage, 1)
+	require.Equal(t, int32(13), usage[0].RatingGroup)
+	require.Equal(t, upf.UUID(), usage[0].UPFID)
 }
 
 func TestInitialMultipleUnitUsageUsesLocalPccRuleTemplate(t *testing.T) {
@@ -235,4 +271,83 @@ func TestGrantedQuotaWithoutUPFIDAppliesToRatingGroup(t *testing.T) {
 	}})
 	require.Equal(t, smf_context.RULE_UPDATE, sm.GetUrrState(upfID, 7))
 	require.Equal(t, uint64(1000), urr.VolumeQuota)
+}
+
+func TestGrantedQuotaAppliesWhenRefCountIsZero(t *testing.T) {
+	const upfID = "anchor-upf"
+	urr := &smf_context.URR{URRID: 7}
+	sm := &smf_context.SMContext{
+		ChargingInfo: map[uint32]*smf_context.ChargingInfo{
+			7: {
+				RatingGroup:    13,
+				UpfId:          upfID,
+				ChargingMethod: models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING,
+			},
+		},
+		UrrTable: map[string]map[uint32]*smf_context.UrrEntry{
+			// Create-time URR may be registered before PDRAppendURRs.
+			upfID: {7: {Rule: urr, State: smf_context.RULE_INITIAL, RefCount: 0}},
+		},
+	}
+	(&Processor{}).updateGrantedQuota(sm, []models.Chf_ConvCharging_MultipleUnitInformation{{
+		RatingGroup: 13,
+		UPFID:       upfID,
+		GrantedUnit: &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 64000},
+		Triggers: []models.Chf_ConvCharging_Trigger{
+			{TriggerType: models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED},
+		},
+	}})
+	require.Equal(t, uint64(64000), urr.VolumeQuota)
+	require.True(t, urr.ReportingTrigger.HasVOLQU())
+	require.Equal(t, smf_context.RULE_INITIAL, sm.GetUrrState(upfID, 7))
+}
+
+func TestEnsureChargingUrrThenApplyCreateGrant(t *testing.T) {
+	require.NoError(t, smf_context.InitSmfContext(&factory.Config{
+		Info: &factory.Info{Version: "1.0.0", Description: "ensure create urr"},
+		Configuration: &factory.Configuration{
+			Sbi:  &factory.Sbi{RegisterIPv4: "127.0.0.1", BindingIPv4: "127.0.0.1"},
+			PFCP: &factory.PFCP{ExternalAddr: "127.0.0.1", NodeID: "127.0.0.1"},
+		},
+	}))
+	upf := smf_context.NewUPF(&pfcptype.NodeID{
+		NodeIdType: pfcptype.NodeIdTypeIpv4Address, IP: net.ParseIP("192.0.2.51").To4(),
+	}, nil)
+	upf.EstablishAssociation(context.Background())
+	t.Cleanup(upf.CancelAssociation)
+
+	sm := smf_context.NewSMContext("imsi-208930000000151", 1)
+	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
+	sm.SelectedUPF = &smf_context.UPNode{UPF: upf}
+	node := smf_context.NewDataPathNode()
+	node.UPF = upf
+	node.UpLinkTunnel.PDR = &smf_context.PDR{PDRID: 1}
+	node.DownLinkTunnel.PDR = &smf_context.PDR{PDRID: 2}
+	path := &smf_context.DataPath{Activated: true, IsDefaultPath: true, FirstDPNode: node}
+	sm.Tunnel.DataPathPool[1] = path
+
+	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
+		ChgDecs: map[string]*models.Pcf_SMPolCtrl_ChargingData{
+			"ChgId-2": {ChgId: "ChgId-2", RatingGroup: 13, Online: true},
+		},
+	}
+	sm.PendingChargingGrant = []models.Chf_ConvCharging_MultipleUnitInformation{{
+		RatingGroup: 13,
+		UPFID:       upf.UUID(),
+		GrantedUnit: &models.Chf_ConvCharging_GrantedUnit{TotalVolume: 128000},
+		Triggers: []models.Chf_ConvCharging_Trigger{
+			{TriggerType: models.Chf_ConvCharging_TriggerType_QUOTA_EXHAUSTED},
+		},
+	}}
+
+	processor := &Processor{}
+	processor.ensureChargingUrrsForPendingGrant(sm, decision)
+	require.NotEmpty(t, getUrrsByRg(sm, upf.UUID(), 13))
+
+	processor.updateGrantedQuota(sm, sm.PendingChargingGrant)
+	urrs := getUrrsByRg(sm, upf.UUID(), 13)
+	require.Len(t, urrs, 1)
+	require.Equal(t, uint64(128000), urrs[0].VolumeQuota)
+	require.True(t, urrs[0].ReportingTrigger.HasVOLQU())
+	require.Equal(t, smf_context.RULE_INITIAL, sm.GetUrrState(upf.UUID(), urrs[0].URRID))
 }
