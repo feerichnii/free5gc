@@ -1281,9 +1281,11 @@ func (p *DataPath) CreateUrrAndChgInfo(smContext *SMContext, chgData *models.Pcf
 	var err2 error
 
 	if chgData.Online {
-		// Online URR: start-of-SDF plus optional period/threshold so interim
-		// usage reaches CHF before the granted quota is exhausted.
-		opts := []UrrOpt{NewMeasureInformation(false, false), SetStartOfSDFTrigger()}
+		// Online URR uses volume quota / period / threshold. Do not set START:
+		// create-time grantedUnit already arms the quota, and Update URR that
+		// keeps START re-arms "start of traffic" on some UPFs so every packet
+		// generates a zero-volume Session Report and a CHF round-trip.
+		opts := []UrrOpt{NewMeasureInformation(false, false)}
 		if smContext.UrrReportTime > 0 {
 			opts = append(opts, NewMeasurementPeriod(smContext.UrrReportTime))
 		}

@@ -9,6 +9,7 @@ import (
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
+	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 	"github.com/free5gc/smf/pkg/factory"
 )
 
@@ -149,6 +150,8 @@ func (p *Processor) ReportUsageAndUpdateQuota(smContext *smf_context.SMContext) 
 
 	if len(multipleUnitUsage) == 0 {
 		logger.ChargingLog.Infof("No report need to be charged")
+		// Still push local URR updates (e.g. clear START after a zero-volume report).
+		p.pushPendingUrrUpdates(smContext)
 		return
 	}
 
@@ -160,68 +163,63 @@ func (p *Processor) ReportUsageAndUpdateQuota(smContext *smf_context.SMContext) 
 	} else if errSendConvergedChargingRequest != nil {
 		logger.ChargingLog.Errorf("Send Charging Data Request[Update] Error[%+v]", errSendConvergedChargingRequest)
 	} else {
-		var pfcpResponseStatus smf_context.PFCPSessionResponseStatus
-
-		upfUrrMap := make(map[string][]*smf_context.URR)
-
 		logger.ChargingLog.Infof("Send Charging Data Request[Update] successfully")
 		smContext.SetState(smf_context.PFCPModification)
 
 		p.updateGrantedQuota(smContext, rsp.MultipleUnitInformation)
-		// Usually only the anchor UPF need	to be updated
-		for upfId, entries := range smContext.UrrTable {
-			for _, entry := range entries {
-				if entry.State == smf_context.RULE_UPDATE {
-					upfUrrMap[upfId] = append(upfUrrMap[upfId], entry.Rule)
-				}
+		p.pushPendingUrrUpdates(smContext)
+	}
+}
+
+func (p *Processor) pushPendingUrrUpdates(smContext *smf_context.SMContext) {
+	upfUrrMap := make(map[string][]*smf_context.URR)
+	for upfId, entries := range smContext.UrrTable {
+		for _, entry := range entries {
+			if entry.State == smf_context.RULE_UPDATE {
+				upfUrrMap[upfId] = append(upfUrrMap[upfId], entry.Rule)
 			}
 		}
+	}
+	if len(upfUrrMap) == 0 {
+		logger.ChargingLog.Infof("Do not have urr that need to update charging information")
+		return
+	}
 
-		if len(upfUrrMap) == 0 {
-			logger.ChargingLog.Infof("Do not have urr that need to update charging information")
-			return
+	smContext.SetState(smf_context.PFCPModification)
+	for upfId, urrList := range upfUrrMap {
+		logger.ChargingLog.Debugf("Sending PFCP Session Modification to UpfId=%s with %d URRs", upfId, len(urrList))
+		for _, urr := range urrList {
+			logger.ChargingLog.Debugf("URR[%d]: VolumeQuota=%d, Trigger.Volqu=%v Trigger.Start=%v",
+				urr.URRID, urr.VolumeQuota, urr.ReportingTrigger.HasVOLQU(), urr.ReportingTrigger.HasSTART())
 		}
 
-		for upfId, urrList := range upfUrrMap {
-			logger.ChargingLog.Debugf("Sending PFCP Session Modification to UpfId=%s with %d URRs", upfId, len(urrList))
-			for _, urr := range urrList {
-				logger.ChargingLog.Debugf("URR[%d]: VolumeQuota=%d, Trigger.Volqu=%v",
-					urr.URRID, urr.VolumeQuota, urr.ReportingTrigger.HasVOLQU())
-			}
-
-			upf := smf_context.GetUpfById(upfId)
-			if upf == nil {
-				logger.PduSessLog.Warnf("Cound not find upf %s", upfId)
-				continue
-			}
-			response, requestErr := p.sendSessionModificationRequest(smContext, &PFCPState{
-				upf: upf, urrList: urrList,
-			})
-			if requestErr != nil {
-				logger.PduSessLog.Warnf("Sending PFCP Session Modification Request to AN UPF error: %+v", requestErr)
+		upf := smf_context.GetUpfById(upfId)
+		if upf == nil {
+			logger.PduSessLog.Warnf("Cound not find upf %s", upfId)
+			continue
+		}
+		response, requestErr := p.sendSessionModificationRequest(smContext, &PFCPState{
+			upf: upf, urrList: urrList,
+		})
+		pfcpResponseStatus := smf_context.SessionUpdateSuccess
+		if requestErr != nil {
+			logger.PduSessLog.Warnf("Sending PFCP Session Modification Request to AN UPF error: %+v", requestErr)
+			pfcpResponseStatus = smf_context.SessionUpdateFailed
+		} else {
+			cause, causeErr := response.Cause.Cause()
+			if causeErr != nil || cause != ie.CauseRequestAccepted {
+				logger.PduSessLog.Warnf(
+					"Received PFCP Session Modification Not Accepted Response from AN UPF: cause=%d err=%v",
+					cause, causeErr,
+				)
 				pfcpResponseStatus = smf_context.SessionUpdateFailed
 			} else {
-				cause, causeErr := response.Cause.Cause()
-				if causeErr != nil || cause != ie.CauseRequestAccepted {
-					logger.PduSessLog.Warnf(
-						"Received PFCP Session Modification Not Accepted Response from AN UPF: cause=%d err=%v",
-						cause, causeErr,
-					)
-					pfcpResponseStatus = smf_context.SessionUpdateFailed
-				} else {
-					logger.PduSessLog.Infoln("Received PFCP Session Modification Accepted Response")
-					pfcpResponseStatus = smf_context.SessionUpdateSuccess
-				}
+				logger.PduSessLog.Infoln("Received PFCP Session Modification Accepted Response")
 			}
-
-			switch pfcpResponseStatus {
-			case smf_context.SessionUpdateSuccess:
-				logger.PfcpLog.Traceln("In case SessionUpdateSuccess")
-				smContext.SetState(smf_context.Active)
-			case smf_context.SessionUpdateFailed:
-				logger.PfcpLog.Traceln("In case SessionUpdateFailed")
-				smContext.SetState(smf_context.Active)
-			}
+		}
+		switch pfcpResponseStatus {
+		case smf_context.SessionUpdateSuccess, smf_context.SessionUpdateFailed:
+			smContext.SetState(smf_context.Active)
 		}
 	}
 }
@@ -245,6 +243,22 @@ func buildMultiUnitUsageFromUsageReport(
 			var triggers []models.Chf_ConvCharging_Trigger
 
 			chgInfo := smContext.ChargingInfo[ur.UrrId]
+			if ur.ReportTpye == models.Chf_ConvCharging_TriggerType_START_OF_SERVICE_DATA_FLOW {
+				// Clear START so the next Update/Create URR does not re-arm
+				// per-packet start-of-traffic reports on the UPF.
+				disarmStartTrigger(smContext, ur.UpfId, ur.UrrId)
+				if ur.TotalVolume == 0 && ur.UplinkVolume == 0 && ur.DownlinkVolume == 0 {
+					upfForQuota := ur.UpfId
+					if chgInfo != nil && chgInfo.UpfId != "" {
+						upfForQuota = chgInfo.UpfId
+					}
+					if urr := smContext.GetUrrRule(upfForQuota, ur.UrrId); urr != nil && urr.VolumeQuota > 0 {
+						logger.ChargingLog.Debugf(
+							"Skip zero-volume START for URR[%d]; quota already granted", ur.UrrId)
+						continue
+					}
+				}
+			}
 			if chgInfo == nil {
 				var urrRule *smf_context.URR
 				if ur.UpfId != "" {
@@ -548,9 +562,11 @@ func (p *Processor) updateGrantedQuota(
 		// Update ALL URRs with the same Rating Group
 		for _, urr := range urrs {
 			logger.ChargingLog.Debugf("Will update URR[%d] with quota from RatingGroup[%d]", urr.URRID, rg)
-			// Preserve START/PERIO/VOLTH already configured on the charging URR.
-			// Replacing the trigger wiped start-of-SDF and interim period reports.
+			// Keep PERIO/VOLTH already configured on the charging URR, but always
+			// clear START: re-provisioning START after a grant re-arms per-packet
+			// start-of-traffic reports on some UPFs.
 			trigger := urr.ReportingTrigger
+			trigger.Flags &^= pfcptype.RPT_TRIG_START
 			realUpf := upfId
 			if chgInfo := smContext.ChargingInfo[urr.URRID]; chgInfo != nil && chgInfo.UpfId != "" {
 				realUpf = chgInfo.UpfId
@@ -696,5 +712,38 @@ func (p *Processor) updateGrantedQuota(
 			}
 			urr.ReportingTrigger = trigger
 		} // end for each urr
+	}
+}
+
+// disarmStartTrigger clears the START reporting trigger on a charging URR and
+// marks it for PFCP update when the URR is already installed. Some UPFs treat
+// Update URR with START as a re-arm of "start of traffic" and report again for
+// every subsequent packet that matches the SDF.
+func disarmStartTrigger(smContext *smf_context.SMContext, upfId string, urrId uint32) {
+	try := func(id string) bool {
+		if id == "" {
+			return false
+		}
+		urr := smContext.GetUrrRule(id, urrId)
+		if urr == nil || !urr.ReportingTrigger.HasSTART() {
+			return false
+		}
+		urr.ReportingTrigger.Flags &^= pfcptype.RPT_TRIG_START
+		if smContext.GetUrrState(id, urrId) != smf_context.RULE_INITIAL {
+			smContext.SetUrrState(id, urrId, smf_context.RULE_UPDATE)
+		}
+		logger.ChargingLog.Debugf("Cleared START trigger on URR[%d] UpfId=%s", urrId, id)
+		return true
+	}
+	if try(upfId) {
+		return
+	}
+	if chg := smContext.ChargingInfo[urrId]; chg != nil && try(chg.UpfId) {
+		return
+	}
+	for id := range smContext.UrrTable {
+		if try(id) {
+			return
+		}
 	}
 }

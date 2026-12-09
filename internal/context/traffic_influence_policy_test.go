@@ -109,7 +109,8 @@ func TestPccRuleCreatePDRIncludesSDFFilter(t *testing.T) {
 			for _, urr := range tunnel.PDR.URR {
 				if info := sm.ChargingInfo[urr.URRID]; info != nil && info.RatingGroup == 13 {
 					foundCharging = true
-					require.True(t, urr.ReportingTrigger.HasSTART())
+					require.False(t, urr.ReportingTrigger.HasSTART(),
+						"online URR must not use START (UPF rematch loop)")
 					if sm.UrrReportTime > 0 {
 						require.Equal(t, sm.UrrReportTime, urr.MeasurementPeriod)
 						require.NotZero(t, urr.ReportingTrigger.Flags&pfcptype.RPT_TRIG_PERIO)

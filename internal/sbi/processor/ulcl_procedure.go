@@ -89,7 +89,9 @@ func (p *Processor) EstablishPSA2(smContext *context.SMContext) {
 
 			chgUrrList := []*context.URR{}
 			for _, urr := range pfcpState.urrList {
-				if urr.ReportingTrigger.HasSTART() {
+				// Online charging URRs no longer carry START; identify them via ChargingInfo.
+				if info := smContext.ChargingInfo[urr.URRID]; info != nil &&
+					info.ChargingMethod == models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING {
 					chgUrrList = append(chgUrrList, urr)
 				}
 			}

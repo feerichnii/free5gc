@@ -301,9 +301,38 @@ func TestGrantedQuotaAppliesWhenRefCountIsZero(t *testing.T) {
 	}})
 	require.Equal(t, uint64(64000), urr.VolumeQuota)
 	require.True(t, urr.ReportingTrigger.HasVOLQU())
-	require.True(t, urr.ReportingTrigger.HasSTART(), "grant must keep start-of-SDF")
+	require.False(t, urr.ReportingTrigger.HasSTART(), "grant must clear START to avoid per-packet rematch")
 	require.NotZero(t, urr.ReportingTrigger.Flags&pfcptype.RPT_TRIG_PERIO, "grant must keep PERIO")
 	require.Equal(t, smf_context.RULE_INITIAL, sm.GetUrrState(upfID, 7))
+}
+
+func TestZeroVolumeStartSkipsCHFWhenQuotaGranted(t *testing.T) {
+	const upfID = "upf-start"
+	urr := &smf_context.URR{URRID: 7, VolumeQuota: 64000}
+	urr.ReportingTrigger.SetSTART()
+	urr.ReportingTrigger.SetVOLQU()
+	sm := &smf_context.SMContext{
+		RequestedUnit: 4096,
+		ChargingInfo: map[uint32]*smf_context.ChargingInfo{
+			7: {
+				RatingGroup:    13,
+				UpfId:          upfID,
+				ChargingMethod: models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING,
+			},
+		},
+		UrrTable: map[string]map[uint32]*smf_context.UrrEntry{
+			upfID: {7: {Rule: urr, State: smf_context.RULE_CREATE, RefCount: 2}},
+		},
+		UrrReports: []smf_context.UsageReport{{
+			UrrId: 7, UpfId: upfID,
+			ReportTpye: models.Chf_ConvCharging_TriggerType_START_OF_SERVICE_DATA_FLOW,
+		}},
+	}
+	usages := buildMultiUnitUsageFromUsageReport(sm)
+	require.Empty(t, usages, "zero-volume START with existing quota must not ask CHF again")
+	require.False(t, urr.ReportingTrigger.HasSTART(), "START must be cleared")
+	require.Equal(t, smf_context.RULE_UPDATE, sm.GetUrrState(upfID, 7),
+		"cleared START must be pushed via Update URR")
 }
 
 func TestEnsureChargingUrrThenApplyCreateGrant(t *testing.T) {
