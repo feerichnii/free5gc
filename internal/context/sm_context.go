@@ -729,7 +729,11 @@ func (c *SMContext) CreatePccRuleDataPath(pccRule *PCCRule,
 	if pccRule.RefQosDataID() == "" {
 		qfi = c.SelectedSessionRule().DefQosQFI
 	}
-	binding := PathQoSBinding{QFI: qfi, QosData: qosData}
+	// FlowInfos must be in the QoS binding so ActivateTunnelAndPDR installs
+	// SDF filters on Create PDR. applyFlowInfos alone ran too late / could be
+	// skipped when ApplyPccRules failed after path creation, leaving N4 PDRs
+	// without a 5-tuple classifier.
+	binding := PathQoSBinding{QFI: qfi, QosData: qosData, FlowInfos: pccRule.FlowInfos}
 	if err := createdDataPath.ActivateTunnelAndPDR(c, uint32(pccRule.Precedence), binding); err != nil {
 		return err
 	}
@@ -783,7 +787,7 @@ func (c *SMContext) CreateDcPccRuleDataPathOnDcTunnel(pccRule *PCCRule,
 	if pccRule.RefQosDataID() == "" {
 		qfi = c.SelectedSessionRule().DefQosQFI
 	}
-	binding := PathQoSBinding{QFI: qfi, QosData: qosData}
+	binding := PathQoSBinding{QFI: qfi, QosData: qosData, FlowInfos: pccRule.FlowInfos}
 	if err := createdDataPath.ActivateDcTunnelAndPDR(c, uint32(pccRule.Precedence), binding); err != nil {
 		return err
 	}

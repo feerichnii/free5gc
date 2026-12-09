@@ -144,6 +144,9 @@ func identityTriggerType(trigger *ie.IE) models.Chf_ConvCharging_TriggerType {
 		return models.Chf_ConvCharging_TriggerType_VALIDITY_TIME
 	case trigger.HasSTART():
 		return models.Chf_ConvCharging_TriggerType_START_OF_SERVICE_DATA_FLOW
+	case trigger.HasPERIO():
+		// Periodic measurement on a charging URR is reported as TIME_LIMIT.
+		return models.Chf_ConvCharging_TriggerType_TIME_LIMIT
 	case trigger.HasIMMER():
 		logger.PduSessLog.Trace("Reports Query by SMF, trigger should be filled later")
 		return ""

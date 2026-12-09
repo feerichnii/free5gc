@@ -1281,8 +1281,16 @@ func (p *DataPath) CreateUrrAndChgInfo(smContext *SMContext, chgData *models.Pcf
 	var err2 error
 
 	if chgData.Online {
-		// For online charging, URR need to report based on the volume threshold and time threshold
-		newURR, err2 = upf.AddURR(urrId, NewMeasureInformation(false, false), SetStartOfSDFTrigger())
+		// Online URR: start-of-SDF plus optional period/threshold so interim
+		// usage reaches CHF before the granted quota is exhausted.
+		opts := []UrrOpt{NewMeasureInformation(false, false), SetStartOfSDFTrigger()}
+		if smContext.UrrReportTime > 0 {
+			opts = append(opts, NewMeasurementPeriod(smContext.UrrReportTime))
+		}
+		if smContext.UrrReportThreshold > 0 {
+			opts = append(opts, NewVolumeThreshold(smContext.UrrReportThreshold))
+		}
+		newURR, err2 = upf.AddURR(urrId, opts...)
 		chgInfo.ChargingMethod = models.Chf_ConvCharging_QuotaManagementIndicator_ONLINE_CHARGING
 	} else if chgData.Offline {
 		// For offline charging, URR only need to report based on the volume threshold

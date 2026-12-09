@@ -9,6 +9,7 @@ import (
 
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
+	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 )
 
 func newTIPolicyContext(t testing.TB) *smf_context.SMContext {
@@ -79,6 +80,45 @@ func assertMarkingQFI(t *testing.T, dp *smf_context.DataPath, qfi uint8) {
 			require.Equal(t, 1, count, "each PDR needs exactly its bound flow's marking QER")
 		}
 	}
+}
+
+func TestPccRuleCreatePDRIncludesSDFFilter(t *testing.T) {
+	sm := newTIPolicyContext(t)
+	rule := tiPCC("SERVICE_1", "", "", 128)
+	rule.FlowInfos[0].FlowDescription = "permit out ip from any to assigned"
+	rule.RefChgData = []string{"ChgId-2"}
+	require.NoError(t, sm.ApplyPccRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
+		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{"SERVICE_1": rule},
+		ChgDecs: map[string]*models.Pcf_SMPolCtrl_ChargingData{
+			"ChgId-2": {ChgId: "ChgId-2", RatingGroup: 13, Online: true},
+		},
+	}))
+	pcc := sm.PCCRules["SERVICE_1"]
+	require.NotNil(t, pcc)
+	require.NotNil(t, pcc.Datapath)
+	foundCharging := false
+	for node := pcc.Datapath.FirstDPNode; node != nil; node = node.Next() {
+		for _, tunnel := range []*smf_context.GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
+			require.NotNil(t, tunnel.PDR.PDI.SDFFilter, "Create PDR must carry SDF from PCC FlowInfos")
+			require.Equal(t, "permit out ip from any to assigned",
+				string(tunnel.PDR.PDI.SDFFilter.FlowDescription))
+			require.Equal(t, uint32(128), tunnel.PDR.Precedence)
+			if !node.IsAnchorUPF() {
+				continue
+			}
+			for _, urr := range tunnel.PDR.URR {
+				if info := sm.ChargingInfo[urr.URRID]; info != nil && info.RatingGroup == 13 {
+					foundCharging = true
+					require.True(t, urr.ReportingTrigger.HasSTART())
+					if sm.UrrReportTime > 0 {
+						require.Equal(t, sm.UrrReportTime, urr.MeasurementPeriod)
+						require.NotZero(t, urr.ReportingTrigger.Flags&pfcptype.RPT_TRIG_PERIO)
+					}
+				}
+			}
+		}
+	}
+	require.True(t, foundCharging, "anchor PDR must reference the rating-group charging URR")
 }
 
 func TestTIDefaultFlowBindingAndWithdrawal(t *testing.T) {

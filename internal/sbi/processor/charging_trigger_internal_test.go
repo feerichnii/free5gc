@@ -276,6 +276,8 @@ func TestGrantedQuotaWithoutUPFIDAppliesToRatingGroup(t *testing.T) {
 func TestGrantedQuotaAppliesWhenRefCountIsZero(t *testing.T) {
 	const upfID = "anchor-upf"
 	urr := &smf_context.URR{URRID: 7}
+	urr.ReportingTrigger.SetSTART()
+	urr.ReportingTrigger.SetPERIO()
 	sm := &smf_context.SMContext{
 		ChargingInfo: map[uint32]*smf_context.ChargingInfo{
 			7: {
@@ -299,6 +301,8 @@ func TestGrantedQuotaAppliesWhenRefCountIsZero(t *testing.T) {
 	}})
 	require.Equal(t, uint64(64000), urr.VolumeQuota)
 	require.True(t, urr.ReportingTrigger.HasVOLQU())
+	require.True(t, urr.ReportingTrigger.HasSTART(), "grant must keep start-of-SDF")
+	require.NotZero(t, urr.ReportingTrigger.Flags&pfcptype.RPT_TRIG_PERIO, "grant must keep PERIO")
 	require.Equal(t, smf_context.RULE_INITIAL, sm.GetUrrState(upfID, 7))
 }
 

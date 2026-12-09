@@ -614,6 +614,28 @@ func SupplementPccRulesFromConfig(decision *models.Pcf_SMPolCtrl_SmPolicyDecisio
 	return nil
 }
 
+func datapathHasSDF(pcc *PCCRule) bool {
+	if pcc == nil || pcc.Datapath == nil {
+		return false
+	}
+	for node := pcc.Datapath.FirstDPNode; node != nil; node = node.Next() {
+		for _, tunnel := range []*GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
+			if tunnel == nil || tunnel.PDR == nil {
+				continue
+			}
+			if tunnel.PDR.PDI.SDFFilter != nil {
+				return true
+			}
+			for _, pdr := range tunnel.AdditionalPDRs {
+				if pdr != nil && pdr.PDI.SDFFilter != nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func applyFlowInfoOrPFD(c *SMContext, pcc *PCCRule) error {
 	appID := pcc.AppId
 
@@ -621,8 +643,12 @@ func applyFlowInfoOrPFD(c *SMContext, pcc *PCCRule) error {
 		return fmt.Errorf("no FlowInfo and AppID")
 	}
 
-	// Apply flow description if it presents
+	// FlowInfos are normally installed via PathQoSBinding during
+	// CreatePccRuleDataPath. Re-applying here would duplicate AdditionalPDRs.
 	if len(pcc.FlowInfos) != 0 {
+		if datapathHasSDF(pcc) {
+			return nil
+		}
 		return pcc.Datapath.applyFlowInfos(c, pcc.FlowInfos)
 	}
 	logger.CfgLog.Tracef("applyFlowInfoOrPFD %+v", pcc.FlowDescription())

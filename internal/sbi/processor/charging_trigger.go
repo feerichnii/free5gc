@@ -9,7 +9,6 @@ import (
 	"github.com/free5gc/openapi/models"
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
-	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 	"github.com/free5gc/smf/pkg/factory"
 )
 
@@ -549,7 +548,9 @@ func (p *Processor) updateGrantedQuota(
 		// Update ALL URRs with the same Rating Group
 		for _, urr := range urrs {
 			logger.ChargingLog.Debugf("Will update URR[%d] with quota from RatingGroup[%d]", urr.URRID, rg)
-			trigger := pfcptype.ReportingTrigger{}
+			// Preserve START/PERIO/VOLTH already configured on the charging URR.
+			// Replacing the trigger wiped start-of-SDF and interim period reports.
+			trigger := urr.ReportingTrigger
 			realUpf := upfId
 			if chgInfo := smContext.ChargingInfo[urr.URRID]; chgInfo != nil && chgInfo.UpfId != "" {
 				realUpf = chgInfo.UpfId
