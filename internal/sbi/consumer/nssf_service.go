@@ -2,6 +2,7 @@ package consumer
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -88,6 +89,7 @@ func (s *nssfService) NSSelectionGetForRegistration(
 		NfType:                          &testNfType,
 		NfId:                            &amfSelf.NfId,
 		SliceInfoRequestForRegistration: &sliceInfo,
+		HomePlmnId:                      homePlmnIdForUe(ue),
 		Tai:                             &ue.Tai, // TS 29.531 R15.3 6.1.3.2.3.1
 	}
 
@@ -141,6 +143,7 @@ func (s *nssfService) NSSelectionGetForPduSession(ue *amf_context.AmfUe, snssai 
 		NfType:                        &testNfType,
 		NfId:                          &amfSelf.NfId,
 		SliceInfoRequestForPduSession: &sliceInfoForPduSession,
+		HomePlmnId:                    homePlmnIdForUe(ue),
 		Tai:                           &ue.Tai, // TS 29.531 R15.3 6.1.3.2.3.1
 	}
 
@@ -185,6 +188,116 @@ func (s *nssfService) SelectNssfWithTimeout(ue *amf_context.AmfUe, nrfUri string
 		}
 		return err
 	})
+}
+
+// homePlmnIdForUe returns the HPLMN of the UE for the Nnssf_NSSelection
+// home-plmn-id query parameter (TS 29.531). Prefer SUPI, then the PLMN
+// captured from SUCI, then the serving PLMN of this AMF.
+func homePlmnIdForUe(ue *amf_context.AmfUe) *models.PlmnId {
+	if ue == nil {
+		return servingPlmnId()
+	}
+	if plmn := plmnIdFromSupi(ue.Supi, candidatePlmnIds(ue)); plmn != nil {
+		return plmn
+	}
+	if ue.PlmnId.Mcc != "" && ue.PlmnId.Mnc != "" {
+		plmn := ue.PlmnId
+		return &plmn
+	}
+	return servingPlmnId()
+}
+
+func candidatePlmnIds(ue *amf_context.AmfUe) []models.PlmnId {
+	var candidates []models.PlmnId
+	if ue.PlmnId.Mcc != "" && ue.PlmnId.Mnc != "" {
+		candidates = append(candidates, ue.PlmnId)
+	}
+	amfSelf := amf_context.GetSelf()
+	for _, guami := range amfSelf.ServedGuamiList {
+		if guami.PlmnId != nil && guami.PlmnId.Mcc != "" && guami.PlmnId.Mnc != "" {
+			candidates = append(candidates, models.PlmnId{Mcc: guami.PlmnId.Mcc, Mnc: guami.PlmnId.Mnc})
+		}
+	}
+	for _, item := range amfSelf.PlmnSupportList {
+		if item.PlmnId != nil && item.PlmnId.Mcc != "" && item.PlmnId.Mnc != "" {
+			candidates = append(candidates, *item.PlmnId)
+		}
+	}
+	if ue.Tai.PlmnId != nil && ue.Tai.PlmnId.Mcc != "" && ue.Tai.PlmnId.Mnc != "" {
+		candidates = append(candidates, *ue.Tai.PlmnId)
+	}
+	return candidates
+}
+
+func plmnIdFromSupi(supi string, candidates []models.PlmnId) *models.PlmnId {
+	const imsiPrefix = "imsi-"
+	if !strings.HasPrefix(supi, imsiPrefix) {
+		return nil
+	}
+	digits := strings.TrimPrefix(supi, imsiPrefix)
+	if len(digits) < 5 {
+		return nil
+	}
+	mcc := digits[:3]
+	rest := digits[3:]
+
+	var best *models.PlmnId
+	for i := range candidates {
+		candidate := candidates[i]
+		if candidate.Mcc != mcc {
+			continue
+		}
+		if len(candidate.Mnc) != 2 && len(candidate.Mnc) != 3 {
+			continue
+		}
+		if strings.HasPrefix(rest, candidate.Mnc) {
+			if best == nil || len(candidate.Mnc) > len(best.Mnc) {
+				plmn := candidate
+				best = &plmn
+			}
+		}
+	}
+	if best != nil {
+		return best
+	}
+
+	mncLen := 2
+	if mccUsesThreeDigitMnc(mcc) {
+		mncLen = 3
+	}
+	if len(rest) < mncLen {
+		return nil
+	}
+	return &models.PlmnId{Mcc: mcc, Mnc: rest[:mncLen]}
+}
+
+// mccUsesThreeDigitMnc is the ITU assignment of 3-digit MNCs for these MCCs.
+func mccUsesThreeDigitMnc(mcc string) bool {
+	switch mcc {
+	case "302", "310", "311", "312", "313", "314", "315", "316",
+		"334", "338", "342", "344", "346", "348", "350", "352",
+		"354", "356", "358", "360", "362", "364", "365", "366", "376":
+		return true
+	default:
+		return false
+	}
+}
+
+func servingPlmnId() *models.PlmnId {
+	amfSelf := amf_context.GetSelf()
+	if len(amfSelf.ServedGuamiList) > 0 && amfSelf.ServedGuamiList[0].PlmnId != nil {
+		guamiPlmn := amfSelf.ServedGuamiList[0].PlmnId
+		if guamiPlmn.Mcc != "" && guamiPlmn.Mnc != "" {
+			return &models.PlmnId{Mcc: guamiPlmn.Mcc, Mnc: guamiPlmn.Mnc}
+		}
+	}
+	if len(amfSelf.PlmnSupportList) > 0 && amfSelf.PlmnSupportList[0].PlmnId != nil {
+		plmn := *amfSelf.PlmnSupportList[0].PlmnId
+		if plmn.Mcc != "" && plmn.Mnc != "" {
+			return &plmn
+		}
+	}
+	return nil
 }
 
 // retryWithTimeout calls fn until it succeeds, sleeping interval between attempts.
